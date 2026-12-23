@@ -16,6 +16,15 @@
 "use strict";
 
 const axios = require("axios");
+const auditLog = require("./auditLog");
+
+function logAuditEvent(action, mint, details) {
+  try {
+    auditLog.appendEvent(action, mint, details);
+  } catch (e) {
+    console.error("[PaperLog] Audit write failed:", e.message);
+  }
+}
 
 // ── Mirror exact values from bot.js CONFIG ─────────────────────────────────
 const PAPER_CONFIG = {
@@ -100,6 +109,15 @@ function logPaperTrade(mint, dex, result, source) {
     sliding8Checked:   false,
     convictionChecked: false,
   };
+
+  logAuditEvent("paper_trade_opened", mint, {
+    symbol: paperPositions[mint].symbol,
+    source: paperPositions[mint].source,
+    entryMarketCapUsd: paperPositions[mint].entryMcap,
+    entryLiquidityUsd: paperPositions[mint].entryLiq,
+    score: paperPositions[mint].score,
+    total: paperPositions[mint].total,
+  });
 
   var srcLabel = source === "migration-snipe" ? "🎯 Migration Snipe" : "👁 Watchlist";
   var bar      = "█".repeat(result.score) + "░".repeat(result.total - result.score);
@@ -290,6 +308,15 @@ if (dex && dex.liq !== undefined && dex.liq !== null) pos.lastLiq = dex.liq;
     };
     paperTrades.push(trade);
     delete paperPositions[mint];
+    logAuditEvent("paper_trade_closed", mint, {
+      symbol: trade.symbol,
+      source: trade.source,
+      gainPercent: trade.gain,
+      peakGainPercent: trade.peakGain,
+      heldMinutes: trade.heldMin,
+      exitReason: trade.exitReason,
+      win: trade.win,
+    });
 
     console.log("[PaperLog] " + (gain >= 0 ? "📈" : "📉") + " Closed: " + pos.symbol + " " + gainStr + " | peak +" + peak.toFixed(1) + "% | " + exitReason);
 

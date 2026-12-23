@@ -10,6 +10,7 @@ const dotenv = require("dotenv");
 dotenv.config();
 
 const axios = require("axios");
+const auditLog = require("./auditLog");
 const WebSocket = require("ws");
 const bs58 = require("bs58");
 const {
@@ -251,6 +252,63 @@ const SKIP = new Set([
 // ==========================================
 // STATE HELPERS
 // ==========================================
+let auditFailureAlerted = false;
+
+function auditEvent(action, mint, details = {}) {
+  try {
+    auditLog.appendEvent(action, mint, details);
+    auditFailureAlerted = false;
+  } catch (e) {
+    console.error("[Audit] Failed to write event:", e.message);
+    if (!auditFailureAlerted) {
+      auditFailureAlerted = true;
+      tg("⚠️ Audit log write failed. Check service logs and persistent storage.");
+    }
+  }
+}
+
+async function auditConfirmedTransaction(signature, mint, side) {
+  try {
+    const tx = await connection.getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    if (!tx || !tx.meta) {
+      auditEvent("transaction_details_unavailable", mint, {
+        signature,
+        side,
+        reason: "transaction_not_indexed",
+      });
+      return;
+    }
+
+    const walletAddress = wallet.publicKey.toBase58();
+    const tokenRows = (rows) => (rows || [])
+      .filter((row) => row.mint === mint && row.owner === walletAddress)
+      .map((row) => BigInt(row.uiTokenAmount.amount || "0"))
+      .reduce((sum, amount) => sum + amount, 0n);
+    const preTokenAmount = tokenRows(tx.meta.preTokenBalances);
+    const postTokenAmount = tokenRows(tx.meta.postTokenBalances);
+
+    auditEvent("transaction_details", mint, {
+      signature,
+      side,
+      slot: tx.slot,
+      feeLamports: tx.meta.fee,
+      tokenAmountBefore: preTokenAmount.toString(),
+      tokenAmountAfter: postTokenAmount.toString(),
+      tokenAmountDelta: (postTokenAmount - preTokenAmount).toString(),
+      executionError: tx.meta.err ? JSON.stringify(tx.meta.err) : null,
+    });
+  } catch (e) {
+    auditEvent("transaction_details_unavailable", mint, {
+      signature,
+      side,
+      reason: (e.message || "unknown error").slice(0, 200),
+    });
+  }
+}
+
 function setMintState(mint, state, meta = {}) {
   const prev = mintState.get(mint);
   mintState.set(mint, {
@@ -260,6 +318,14 @@ function setMintState(mint, state, meta = {}) {
     score: meta.score || 0,
     lastUpdated: Date.now(),
     ...meta
+  });
+
+  auditEvent("mint_state_changed", mint, {
+    from: prev ? prev.state : null,
+    to: state,
+    reason: meta.reason || null,
+    source: meta.source || null,
+    score: meta.score === undefined ? null : meta.score,
   });
 
   if (prev && prev.state !== state) {
@@ -282,7 +348,13 @@ let tgPollBackoff = 3000;
 
 function tg(msg) {
   if (!CONFIG.TELEGRAM_BOT_TOKEN || !CONFIG.TELEGRAM_CHAT_ID) return;
-  tgQ.push({ msg });
+  tgQ.push({ msg, plain: false });
+  if (!tgBusy) nextTg();
+}
+
+function tgPlain(msg) {
+  if (!CONFIG.TELEGRAM_BOT_TOKEN || !CONFIG.TELEGRAM_CHAT_ID) return;
+  tgQ.push({ msg, plain: true });
   if (!tgBusy) nextTg();
 }
 
@@ -305,9 +377,9 @@ function nextTg() {
     const payload = {
       chat_id: CONFIG.TELEGRAM_CHAT_ID,
       text: item.msg,
-      parse_mode: "Markdown",
       disable_web_page_preview: true,
     };
+    if (!item.plain) payload.parse_mode = "Markdown";
     if (item.buttons) {
       payload.reply_markup = { inline_keyboard: item.buttons };
     }
@@ -329,6 +401,27 @@ function tgAnswerCallback(id, text) {
     { callback_query_id: id, text: text || "" },
     { timeout: 8000 }
   ).catch(() => {});
+}
+
+function formatAuditEvent(event) {
+  const details = event.details || {};
+  const summaryParts = [
+    details.action,
+    details.decision,
+    details.reason,
+    details.source,
+    details.engine,
+    details.score === undefined ? null : "score " + details.score + "/" + details.total,
+    details.percent === undefined ? null : details.percent + "% sold",
+    details.feeLamports === undefined ? null : "fee " + details.feeLamports + " lamports",
+    details.tokenAmountDelta === undefined ? null : "token delta " + details.tokenAmountDelta,
+    details.pnl === undefined ? null : "PnL " + Number(details.pnl).toFixed(4) + " SOL",
+    details.signature ? "tx " + details.signature.slice(0, 12) : null,
+  ].filter(Boolean);
+  const safeSummary = summaryParts.join(" · ").replace(/[\r\n]/g, " ").slice(0, 140);
+  return event.timestamp + " " + event.action +
+    (event.mint ? " " + event.mint.slice(0, 8) : "") +
+    (safeSummary ? " — " + safeSummary : "");
 }
 
 async function pollCallbacks() {
@@ -355,9 +448,11 @@ async function pollCallbacks() {
 
         if (data.startsWith("refresh:")) {
           const mint = data.replace("refresh:", "");
+          auditEvent("telegram_callback", mint, { action: "refresh" });
           console.log("🔄 [TG] Refresh:", mint.slice(0, 8));
           const dex = await fetchDex(mint, 3);
           if (!dex) {
+            auditEvent("market_data_unavailable", mint, { source: "telegram-refresh" });
             tg("⚠️ No data for `" + mint.slice(0, 8) + "...`");
           } else {
             const e2 = processedMints.get(mint);
@@ -367,7 +462,7 @@ async function pollCallbacks() {
               : fsa;
             dex.ageMin = (Date.now() - bestTs2) / 60000;
             dex.ageHours = dex.ageMin / 60;
-            const result = await runFilters(mint, dex);
+            const result = await runFilters(mint, dex, "telegram-refresh");
             const bar = "█".repeat(result.score) + "░".repeat(result.total - result.score);
             tgWithButtons(
               "🔄 *Refresh — " + dex.name + " (" + dex.symbol + ")*\n" +
@@ -396,6 +491,7 @@ async function pollCallbacks() {
 
         if (data.startsWith("buy:")) {
           const mint = data.replace("buy:", "");
+          auditEvent("telegram_callback", mint, { action: "force_buy" });
           if (positions[mint] && positions[mint].symbol) {
             tg("⚠️ Already in position for `" + mint.slice(0, 8) + "...`");
           } else {
@@ -403,9 +499,10 @@ async function pollCallbacks() {
             tg("🟢 *Force buy triggered* — `" + mint.slice(0, 8) + "...`");
             const dex = await fetchDex(mint, 3);
             if (dex) {
-              const result = await runFilters(mint, dex);
+              const result = await runFilters(mint, dex, "telegram-force");
               await queueBuyRequest(mint, dex, result, "telegram-force");
             } else {
+              auditEvent("market_data_unavailable", mint, { source: "telegram-force" });
               tg("❌ Force buy failed — no market data");
             }
           }
@@ -414,15 +511,38 @@ async function pollCallbacks() {
 
       const msg = update.message;
       if (msg && msg.text) {
-        const cmd = msg.text.trim().toLowerCase();
+        const rawCmd = msg.text.trim();
+        const cmd = rawCmd.toLowerCase();
+        const commandName = cmd.split(/\s+/)[0];
         console.log("📩 [TG] Command:", cmd);
 
-        if (cmd === "/pause") {
+        if ([
+          "/audit", "/pause", "/resume", "/status", "/paper",
+          "/brain", "/state", "/patterns", "/trends",
+        ].includes(commandName)) {
+          const auditMint = commandName === "/audit" ? rawCmd.split(/\s+/)[1] || null : null;
+          auditEvent("telegram_command", auditMint, { command: commandName });
+        }
+
+        if (cmd === "/audit" || cmd.startsWith("/audit ")) {
+          const mint = rawCmd.split(/\s+/)[1] || null;
+          try {
+            const events = auditLog.getRecentEvents({ mint: mint || undefined, limit: 12 });
+            const title = mint ? "Audit for " + mint : "Recent audit events";
+            const lines = events.map(formatAuditEvent);
+            tgPlain(title + "\n" + (lines.length ? lines.join("\n") : "No recorded events."));
+          } catch (e) {
+            console.error("[Audit] Query failed:", e.message);
+            tgPlain("Audit query failed: " + e.message);
+          }
+        } else if (cmd === "/pause") {
           botPaused = true;
+          auditEvent("bot_paused", null, { source: "telegram" });
           const activeCount = Object.keys(positions).filter((m) => positions[m] && positions[m].symbol).length;
           tg("⏸ *Bot PAUSED*\nNo new buys will be made.\nCurrent positions: " + activeCount + "\nSells and monitoring still active.\nType /resume to restart buying.");
         } else if (cmd === "/resume") {
           botPaused = false;
+          auditEvent("bot_resumed", null, { source: "telegram" });
           tg("▶️ *Bot RESUMED*\nBuying is active again. Ready to snipe! 🎯");
         } else if (cmd === "/status") {
           const activeMints = Object.keys(positions).filter((m) => positions[m] && positions[m].symbol);
@@ -806,10 +926,31 @@ function fmtChecks(checks) {
 // ==========================================
 // FILTERS
 // ==========================================
-async function runFilters(mint, dex) {
+async function runFilters(mint, dex, source = "unknown") {
   let score = 0;
   const checks = {};
   const ageSec = dex.ageMin * 60;
+  const finish = (result) => {
+    auditEvent("screening_result", mint, {
+      source,
+      decision: result.pass ? "pass" : "skip",
+      score: result.score,
+      total: result.total,
+      checks: Object.fromEntries(Object.entries(result.checks).map(([key, check]) => [
+        key,
+        { pass: check.pass, value: check.val },
+      ])),
+      market: {
+        symbol: dex.symbol,
+        name: dex.name,
+        marketCapUsd: dex.mcap,
+        liquidityUsd: dex.liq,
+        volume24hUsd: dex.vol24h,
+        ageMinutes: dex.ageMin,
+      },
+    });
+    return result;
+  };
 
   const mcapPass = dex.mcap >= CONFIG.MIN_MCAP_USD;
   if (mcapPass) score++;
@@ -855,10 +996,19 @@ async function runFilters(mint, dex) {
 
   const maxTop10Pct = ageSec <= 30 ? 50 : ageSec <= 120 ? 45 : ageSec <= 600 ? 40 : 20;
 
-  const holderResults = await Promise.all([
-    getCachedHolders(mint),
-    getTotalHolderCount(mint),
-  ]);
+  let holderResults;
+  try {
+    holderResults = await Promise.all([
+      getCachedHolders(mint),
+      getTotalHolderCount(mint),
+    ]);
+  } catch (e) {
+    auditEvent("screening_failed", mint, {
+      source,
+      error: (e.message || "unknown error").slice(0, 240),
+    });
+    throw e;
+  }
 
   const holders = holderResults[0];
   const totalCount = holderResults[1];
@@ -877,7 +1027,7 @@ async function runFilters(mint, dex) {
         label: "Top10 %",
         val: "n/a — holder count too low"
       };
-      return { pass: false, score, total: 7, checks, isCluster: false };
+      return finish({ pass: false, score, total: 7, checks, isCluster: false });
     }
 
     const top10 = holders.slice(0, 10).reduce((s, h) => s + (h.percentage || 0), 0);
@@ -914,7 +1064,7 @@ async function runFilters(mint, dex) {
       }
     }
 
-    return { pass: score === 7, score, total: 7, checks, isCluster };
+    return finish({ pass: score === 7, score, total: 7, checks, isCluster });
   }
 
   checks.lp = {
@@ -928,7 +1078,7 @@ async function runFilters(mint, dex) {
     val: "n/a — holder data unavailable"
   };
 
-  return { pass: false, score, total: 7, checks, isCluster: false };
+  return finish({ pass: false, score, total: 7, checks, isCluster: false });
 }
 
 // ==========================================
@@ -1398,16 +1548,29 @@ async function queueBuyRequest(mint, dex, result, source, overrideSol, precomput
   if (current.state === "buying" || current.state === "bought" ||
       current.state === "selling" || current.state === "sold" ||
       current.state === "blocked") {
+    auditEvent("buy_request_rejected", mint, {
+      source: source || "unknown",
+      reason: "state_" + current.state,
+    });
     console.log("   ⛔ [" + mint.slice(0, 8) + "] queueBuyRequest ignored — state: " + current.state);
     return;
   }
 
   if (buyQueue.has(mint)) {
+    auditEvent("buy_request_rejected", mint, {
+      source: source || "unknown",
+      reason: "already_queued",
+    });
     console.log("   ⛔ [" + mint.slice(0, 8) + "] Already queued — ignoring duplicate from: " + source);
     return;
   }
 
   buyQueue.set(mint, { dex, result, source: source || "unknown", overrideSol, bundle: precomputedBundle });
+  auditEvent("buy_request_queued", mint, {
+    source: source || "unknown",
+    score: result && result.score,
+    amountSol: overrideSol || CONFIG.BUY_AMOUNT_SOL,
+  });
   setMintState(mint, "queued", { source: source || "unknown", score: result && result.score });
   console.log("   📥 [" + mint.slice(0, 8) + "] Queued for buy — source:", source || "unknown");
 
@@ -1428,6 +1591,17 @@ function recordTrade(symbol, mint, solSpent, solReceived, reason, tiers) {
   const pnl = solReceived - solSpent;
   const pnlPct = solSpent > 0 ? (pnl / solSpent) * 100 : 0;
   const win = pnl > 0;
+
+  auditEvent("trade_closed", mint, {
+    symbol,
+    solSpent,
+    solReceived,
+    pnl,
+    pnlPct,
+    reason,
+    tiers,
+    win,
+  });
 
   pnlTrades.push({
     symbol, mint, solSpent, solReceived, pnl, pnlPct, reason, tiers,
@@ -1503,8 +1677,18 @@ async function jupiterSwap(inputMint, outputMint, amount, slippageBps = 500) {
   let lastErr = null;
 
   for (let attempt = 1; attempt <= 3; attempt++) {
+    const slip = slips[attempt - 1];
+    const side = inputMint === CONFIG.WSOL ? "buy" : "sell";
+    const mint = side === "buy" ? outputMint : inputMint;
+    auditEvent("swap_attempt", mint, {
+      side,
+      attempt,
+      amountRaw: String(amount),
+      slippageBps: slip,
+      inputMint,
+      outputMint,
+    });
     try {
-      const slip = slips[attempt - 1];
       console.log("   🔄 Jupiter attempt " + attempt + "/3 | slip: " + slip + "bps");
 
       const quoteRes = await axios.get(
@@ -1534,10 +1718,23 @@ async function jupiterSwap(inputMint, outputMint, amount, slippageBps = 500) {
 
       const tx = VersionedTransaction.deserialize(Buffer.from(swapRes.data.swapTransaction, "base64"));
       tx.sign([wallet]);
+      auditEvent("swap_transaction_built", mint, {
+        side,
+        attempt,
+        slippageBps: slip,
+        quotedOutputRaw: quoteRes.data.outAmount,
+        priceImpactPct: quoteRes.data.priceImpactPct,
+      });
       return tx;
     } catch (e) {
       lastErr = e;
       const is429 = e.response && e.response.status === 429;
+      auditEvent("swap_attempt_failed", mint, {
+        side,
+        attempt,
+        slippageBps: slip,
+        error: (e.message || "unknown error").slice(0, 200),
+      });
       console.log("   ⚠️ Jupiter attempt " + attempt + " failed: " + (e.message || "").slice(0, 100));
       if (attempt < 3) await new Promise((r) => setTimeout(r, (is429 ? 2500 : 1500) * attempt));
     }
@@ -1547,6 +1744,10 @@ async function jupiterSwap(inputMint, outputMint, amount, slippageBps = 500) {
 
 async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, source) {
   if (buying.has(mint)) {
+    auditEvent("buy_request_rejected", mint, {
+      source: source || "unknown",
+      reason: "buy_already_in_progress",
+    });
     console.log("   ⚠️ Buy in progress:", mint.slice(0, 8));
     return;
   }
@@ -1588,11 +1789,20 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
 
   if (botPaused) {
     console.log("   ⏸ Bot paused — skipping buy for:", mint.slice(0, 8));
+    auditEvent("buy_request_rejected", mint, {
+      source: source || "unknown",
+      reason: "bot_paused",
+    });
     buying.delete(mint);
     return;
   }
 
   const washResult = checkWashTrading(dex);
+  auditEvent("pre_buy_check", mint, {
+    check: "wash_trading",
+    passed: !washResult.wash,
+    reason: washResult.reason || null,
+  });
   if (washResult.wash) {
     console.log("   🚿 Wash trading detected — " + washResult.reason);
     tg("🚿 *Wash trading — skipped*\n*" + dex.name + " (" + dex.symbol + ")*\n" + washResult.reason + "\nMint: `" + mint + "`");
@@ -1602,6 +1812,12 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
   }
 
   const authority = await checkMintAuthority(mint);
+  auditEvent("pre_buy_check", mint, {
+    check: "mint_authority",
+    passed: authority.safe,
+    transient: !!authority.transient,
+    reason: authority.reason || null,
+  });
   if (!authority.safe) {
     console.log("   🔒 Authority blocked — " + authority.reason);
     tg("🔒 *Authority check — skipped*\n*" + dex.name + " (" + dex.symbol + ")*\n" + authority.reason + "\nMint: `" + mint + "`");
@@ -1612,6 +1828,12 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
   }
 
   const honeypot = await checkHoneypot(mint);
+  auditEvent("pre_buy_check", mint, {
+    check: "sell_route_safety",
+    passed: honeypot.safe,
+    transient: !!honeypot.transient,
+    reason: honeypot.reason || null,
+  });
   if (!honeypot.safe) {
     console.log("   🍯 Honeypot blocked — " + honeypot.reason);
     tg("🍯 *Honeypot detected — skipped*\n*" + dex.name + " (" + dex.symbol + ")*\n" + honeypot.reason + "\nMint: `" + mint + "`");
@@ -1622,6 +1844,12 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
   }
 
   const bundle = precomputedBundle || await checkBundle(mint);
+  auditEvent("pre_buy_check", mint, {
+    check: "bundle_detection",
+    passed: !bundle.bundled,
+    score: bundle.score,
+    reason: bundle.reason || null,
+  });
   if (bundle.bundled) {
     console.log("   🎯 Bundle blocked — " + bundle.reason);
     tg(
@@ -1652,6 +1880,14 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
     [[{ text: "🔄 Refresh", callback_data: "refresh:" + mint }]]
   );
 
+  auditEvent("buy_attempt", mint, {
+    source: source || "unknown",
+    amountSol: buySol,
+    enginePreference: CONFIG.USE_JITO ? "Jito with Jupiter fallback" : "Jupiter",
+    marketCapUsd: dex.mcap,
+    score: result && result.score,
+  });
+
   try {
     const solLam = Math.floor(buySol * LAMPORTS_PER_SOL);
     let sig;
@@ -1659,6 +1895,7 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
 
     try {
       if (!CONFIG.USE_JITO) throw new Error("jito disabled");
+      auditEvent("jito_attempt", mint, { side: "buy", amountSol: buySol });
       console.log("   ⚡ Trying Jito Bundle Engine...");
       const jitoResult = await jitoExecutor.executeTrade(mint, "buy", buySol);
       if (jitoResult && jitoResult.error) throw new Error(jitoResult.error.message || JSON.stringify(jitoResult.error));
@@ -1666,6 +1903,16 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
       usedEngine = "Jito";
       console.log("   ✅ JITO BUNDLE LANDED:", sig);
     } catch (jitoErr) {
+      if (CONFIG.USE_JITO) {
+        auditEvent("jito_attempt_failed", mint, {
+          error: (jitoErr.message || "unknown error").slice(0, 200),
+        });
+        auditEvent("execution_fallback", mint, {
+          from: "Jito",
+          to: "Jupiter",
+          reason: (jitoErr.message || "unknown error").slice(0, 160),
+        });
+      }
       if (CONFIG.USE_JITO) console.log("   ⚠️ Jito failed (" + (jitoErr.message || "").slice(0, 60) + ") — falling back to Jupiter...");
       const tx = await jupiterSwap(CONFIG.WSOL, mint, solLam, 800);
       const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
@@ -1711,6 +1958,13 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
     }, 1000);
 
     setMintState(mint, "bought", { source: source || "unknown", engine: usedEngine, entryMcap: dex.mcap });
+    auditEvent("buy_confirmed", mint, {
+      signature: sig,
+      engine: usedEngine,
+      amountSol: buySol,
+      entryMarketCapUsd: dex.mcap,
+    });
+    auditConfirmedTransaction(sig, mint, "buy");
     tg(
       "✅ *Buy Confirmed [" + usedEngine + "] — " + dex.name + " (" + dex.symbol + ")*\n" +
       "━━━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -1722,6 +1976,10 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
     );
   } catch (err) {
     console.error("   ❌ Buy FAILED:", err.message);
+    auditEvent("buy_failed", mint, {
+      source: source || "unknown",
+      error: (err.message || "unknown error").slice(0, 240),
+    });
     tg("❌ *Buy FAILED*\n*" + dex.name + "*\nError: `" + (err.message || "").slice(0, 200) + "`");
     const errMsg = (err.message || "").toLowerCase();
     if (errMsg.includes("insufficient") || errMsg.includes("not enough")) {
@@ -1737,6 +1995,7 @@ async function executeBuy(mint, dex, result, overrideSol, precomputedBundle, sou
 
 async function executeSell(mint, pct, reason) {
   if (selling.has(mint)) {
+    auditEvent("sell_skipped", mint, { reason: "sell_already_in_progress", percent: pct });
     console.log("   ⚠️ Sell already in progress:", mint.slice(0, 8));
     return;
   }
@@ -1746,11 +2005,18 @@ async function executeSell(mint, pct, reason) {
 
   const pos = positions[mint];
   if (!pos) {
+    auditEvent("sell_skipped", mint, { reason: "no_position", percent: pct });
     selling.delete(mint);
     return;
   }
 
   console.log("📤 SELL " + pct + "% " + pos.symbol + " | " + reason);
+  auditEvent("sell_attempt", mint, {
+    symbol: pos.symbol,
+    percent: pct,
+    reason,
+    engine: "Jupiter",
+  });
 
   try {
     const mintPk = new PublicKey(mint);
@@ -1761,14 +2027,25 @@ async function executeSell(mint, pct, reason) {
     const tokens = Math.floor(balance * (pct / 100));
     if (tokens <= 0) {
       console.log("   ⚠️ No balance");
+      auditEvent("sell_skipped", mint, { reason: "no_token_balance", percent: pct });
       delete positions[mint];
       selling.delete(mint);
       return;
     }
 
     checkSellViable(mint, tokens).then((v) => {
+      auditEvent("pre_sell_check", mint, {
+        passed: v.viable,
+        impact: v.impact === undefined ? null : v.impact,
+        reason: v.reason || null,
+      });
       if (!v.viable) console.log("   ⚠️ [PreSell] " + pos.symbol + " — " + v.reason + " (selling anyway)");
-    }).catch(() => {});
+    }).catch((e) => {
+      auditEvent("pre_sell_check_failed", mint, {
+        error: (e.message || "unknown error").slice(0, 200),
+      });
+      console.error("   ⚠️ [PreSell] check failed:", e.message);
+    });
 
     let solBefore = 0;
     try {
@@ -1794,6 +2071,15 @@ async function executeSell(mint, pct, reason) {
     }
 
     pos.totalReceived = (pos.totalReceived || 0) + solReceived;
+    auditEvent("sell_confirmed", mint, {
+      signature: sig,
+      symbol: pos.symbol,
+      percent: pct,
+      solReceived,
+      cumulativeSolReceived: pos.totalReceived,
+      reason,
+    });
+    auditConfirmedTransaction(sig, mint, "sell");
 
     if (pct >= 100) {
       recordTrade(
@@ -1808,6 +2094,7 @@ async function executeSell(mint, pct, reason) {
       delete positions[mint];
 
       setTimeout(async () => {
+        auditEvent("rent_reclaim_attempt", mint, { symbol: pos.symbol });
         try {
           const mintPk2 = new PublicKey(mint);
           const userATA2 = getAssociatedTokenAddressSync(mintPk2, wallet.publicKey);
@@ -1819,8 +2106,13 @@ async function executeSell(mint, pct, reason) {
           txClose.sign(wallet);
           const sig2 = await connection.sendRawTransaction(txClose.serialize(), { skipPreflight: true });
           await connection.confirmTransaction({ signature: sig2, blockhash, lastValidBlockHeight }, "confirmed");
+          auditEvent("rent_reclaim_confirmed", mint, { signature: sig2, symbol: pos.symbol });
           tg("♻️ Rent reclaimed — " + pos.symbol + " +0.0020 SOL");
         } catch (e) {
+          auditEvent("rent_reclaim_failed", mint, {
+            symbol: pos.symbol,
+            error: (e.message || "unknown error").slice(0, 200),
+          });
           console.log("⚠️ Rent reclaim failed:", (e.message || "").slice(0, 60));
         }
       }, 3000);
@@ -1830,6 +2122,12 @@ async function executeSell(mint, pct, reason) {
       pct + "% | " + reason + "\n[TX](" + link + ")");
   } catch (err) {
     console.error("   ❌ Sell failed:", err.message);
+    auditEvent("sell_failed", mint, {
+      symbol: pos && pos.symbol,
+      percent: pct,
+      reason,
+      error: (err.message || "unknown error").slice(0, 240),
+    });
     tg("❌ *Sell FAILED — " + (pos && pos.symbol || mint.slice(0, 8)) + "*\nError: `" + (err.message || "").slice(0, 200) + "`");
   } finally {
     selling.delete(mint);
@@ -2255,7 +2553,7 @@ async function scanWatchlist() {
       w.mcapHistory.push({ mcap: dex.mcap, ts: Date.now() });
       if (w.mcapHistory.length > 10) w.mcapHistory.shift();
 
-      const result = await runFilters(mint, dex);
+      const result = await runFilters(mint, dex, "watchlist");
       const bar = "█".repeat(result.score) + "░".repeat(result.total - result.score);
 
       if (w.lastLoggedScore !== result.score) {
@@ -2274,6 +2572,12 @@ async function scanWatchlist() {
         if (slopeOk) {
           if (!positions[mint] && !buying.has(mint) && !w.alerted) {
             w.alerted = true;
+            auditEvent("watchlist_triggered", mint, {
+              symbol: dex.symbol,
+              score: result.score,
+              slopeConfirmed: true,
+              marketCapUsd: dex.mcap,
+            });
             if (paperLog && paperLog.logPaperTrade) paperLog.logPaperTrade(mint, dex, result, "watchlist");
             console.log("   👁 [" + w.symbol + "] 7/7 + slope — AUTO-BUY via queue");
             tgWithButtons(
@@ -2295,10 +2599,19 @@ async function scanWatchlist() {
         }
       } else if (result.score <= 5) {
         console.log("   👁 [" + w.symbol + "] Score dropped to " + result.score + "/7 — removed");
+        auditEvent("watchlist_removed", mint, {
+          symbol: w.symbol,
+          reason: "score_dropped",
+          score: result.score,
+        });
         watchlist.delete(mint);
       }
     } catch (e) {
       console.error("Watchlist error [" + w.symbol + "]:", e.message);
+      auditEvent("watchlist_scan_failed", mint, {
+        symbol: w.symbol,
+        error: (e.message || "unknown error").slice(0, 200),
+      });
     }
   }
 }
@@ -2308,8 +2621,19 @@ async function scanWatchlist() {
 // ==========================================
 async function handleMigration(mint, source) {
   let entry = processedMints.get(mint);
-  if (entry && entry.retries >= CONFIG.RESCAN_MAX) return;
-  if (entry && Date.now() - entry.lastTry < 5000) return;
+  if (entry && entry.retries >= CONFIG.RESCAN_MAX) {
+    auditEvent("migration_ignored", mint, { reason: "retry_limit", retry: entry.retries });
+    return;
+  }
+  if (entry && Date.now() - entry.lastTry < 5000) {
+    auditEvent("migration_ignored", mint, { reason: "retry_throttle", retry: entry.retries });
+    return;
+  }
+  auditEvent("migration_detected", mint, {
+    source,
+    rescan: !!entry,
+    retry: entry ? entry.retries : 0,
+  });
 
   processedMints.set(mint, {
     retries: (entry && entry.retries || 0) + 1,
@@ -2332,6 +2656,7 @@ async function handleMigration(mint, source) {
     const fullyMigrated = await isFullyMigrated(mint);
     if (!fullyMigrated) {
       console.log("   ⏭ [" + mint.slice(0, 8) + "] still bonding — retry later");
+      auditEvent("migration_waiting", mint, { reason: "still_bonding" });
       return;
     }
 
@@ -2342,9 +2667,20 @@ async function handleMigration(mint, source) {
     ]);
 
     walletBought = walletBoughtResult;
+    auditEvent("migration_checks_completed", mint, {
+      fullyMigrated: true,
+      migrationWalletBought: walletBought,
+      bondingRisk: !!(bondingResult && bondingResult.rug),
+      bondingRiskReason: bondingResult && bondingResult.reason || null,
+    });
 
     if (bondingResult && bondingResult.rug) {
       console.log("   🧬 Bonding rug pattern — skipping " + mint.slice(0, 8) + " | " + bondingResult.reason);
+      auditEvent("migration_rejected", mint, {
+        reason: "bonding_history_risk",
+        score: bondingResult.score,
+        detail: bondingResult.reason,
+      });
       tg(
         "🧬 *Bonding rug pattern — skipped*\n" +
         "━━━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -2367,6 +2703,7 @@ async function handleMigration(mint, source) {
   const dex = await fetchDex(mint);
   if (!dex) {
     console.log("   ⚠️ No data — rescanning in 13s");
+    auditEvent("market_data_unavailable", mint, { source, retryScheduled: true });
     setTimeout(() => {
       const e = processedMints.get(mint);
       if (e && e.retries < CONFIG.RESCAN_MAX) queueMigration(mint, "Rescan", 1);
@@ -2390,7 +2727,7 @@ async function handleMigration(mint, source) {
   console.log("   ║  Vol: $" + Math.round(dex.vol24h).toLocaleString() + "  Age: " + ageStr);
   console.log("   ╚══════════════════════════════════════╝");
 
-  const result = await runFilters(mint, dex);
+  const result = await runFilters(mint, dex, "migration:" + source);
   const bar = "█".repeat(result.score) + "░".repeat(result.total - result.score);
   console.log("   Score: " + result.score + "/7 [" + bar + "] " + (result.pass ? "🟢 BUYING" : "🔴 SKIP"));
 
@@ -2450,6 +2787,12 @@ async function handleMigration(mint, source) {
         mcapHistory: [{ mcap: dex.mcap, ts: Date.now() }],
       });
 
+      auditEvent("watchlist_added", mint, {
+        symbol: dex.symbol,
+        score: result.score,
+        marketCapUsd: dex.mcap,
+        liquidityUsd: dex.liq,
+      });
       tg(
         "👁 *Watchlist Added — " + dex.name + " (" + dex.symbol + ")*\n" +
         "━━━━━━━━━━━━━━━━━━━━━━━━\n" +
@@ -2464,6 +2807,11 @@ async function handleMigration(mint, source) {
 
   if (CONFIG.BRAIN_ENABLED && advice.mood === "cooling" && advice.nudge <= 0) {
     console.log("   🧠 Brain blocked — cooling mood, nudge " + advice.nudge + " [" + dex.symbol + "]");
+    auditEvent("decision_blocked", mint, {
+      reason: "brain_cooling",
+      mood: advice.mood,
+      nudge: advice.nudge,
+    });
     tg("🧠 *Brain blocked* — cooling session\n*" + dex.name + " (" + dex.symbol + ")*\n" + advice.summary + "\nMint: `" + mint + "`");
     return;
   }
@@ -2497,9 +2845,16 @@ async function handleMigration(mint, source) {
       dex2.ageMin = (Date.now() - bestTs) / 60000;
       dex2.ageHours = dex2.ageMin / 60;
 
-      const result2 = await runFilters(mint, dex2);
+      const result2 = await runFilters(mint, dex2, "migration-slope");
       const slopeOk = (dex2.mcap - dex.mcap) > CONFIG.SLOPE_MIN;
       const stillPass = result2.pass;
+      auditEvent("slope_recheck", mint, {
+        score: result2.score,
+        pass: stillPass,
+        slopeConfirmed: slopeOk,
+        marketCapBeforeUsd: dex.mcap,
+        marketCapAfterUsd: dex2.mcap,
+      });
 
       console.log("   🔍 Re-score: " + result2.score + "/7 | slope " + (slopeOk ? "✅" : "❌") + " | mcap " + Math.round(dex.mcap) + " → " + Math.round(dex2.mcap));
 
@@ -2543,8 +2898,13 @@ async function handleMigration(mint, source) {
         ]]
       );
       return;
+    } else {
+      auditEvent("slope_recheck_failed", mint, { reason: "market_data_unavailable" });
     }
   } catch (e) {
+    auditEvent("slope_recheck_failed", mint, {
+      error: (e.message || "unknown error").slice(0, 200),
+    });
     console.error("   Slope scan error:", e.message);
   }
 
@@ -2577,14 +2937,22 @@ function queueMigration(mint, source, priority) {
   const existing = migrationQueue.findIndex((q) => q.mint === mint);
   if (existing > -1) {
     if (p < migrationQueue[existing].priority) {
+      auditEvent("migration_queue_reprioritized", mint, {
+        source,
+        previousPriority: migrationQueue[existing].priority,
+        priority: p,
+      });
       migrationQueue[existing].priority = p;
       migrationQueue.sort((a, b) => a.priority - b.priority);
+    } else {
+      auditEvent("migration_queue_deduplicated", mint, { source, priority: p });
     }
     return;
   }
 
   migrationQueue.push({ mint, source, priority: p, queuedAt: Date.now() });
   migrationQueue.sort((a, b) => a.priority - b.priority);
+  auditEvent("migration_queued", mint, { source, priority: p });
   console.log("📥 Queued [" + source + " P" + p + "] " + mint.slice(0, 8) + " | queue=" + migrationQueue.length);
 
   if (!queueWorkerBusy) runQueueWorker();
@@ -2800,6 +3168,10 @@ async function poll() {
 console.log("╔══════════════════════════════════════════════╗");
 console.log("║   PUMP.FUN MIGRATION SNIPER — CLEAN BUILD  ║");
 console.log("╚══════════════════════════════════════════════╝");
+auditEvent("bot_started", null, {
+  wallet: wallet.publicKey.toBase58(),
+  auditLogPath: process.env.AUDIT_LOG_PATH || "data/audit.ndjson",
+});
 console.log("Wallet  : " + wallet.publicKey.toBase58());
 console.log("Watching: " + CONFIG.MIGRATION_PROGRAM);
 console.log("Buy     : " + CONFIG.BUY_AMOUNT_SOL + " SOL");
